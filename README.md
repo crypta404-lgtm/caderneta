@@ -99,6 +99,14 @@ As chaves ficam **só** em variáveis de ambiente, nunca no código nem no Git:
 Para publicar no Railway: New Project > Deploy from GitHub repo > `caderneta`.
 No serviço, em Settings, defina **Root Directory = `backend`** e gere um domínio
 em Networking. O Railway define a `PORT` sozinho. Cadastre as variáveis acima
-em Variables.
+em Variables, sem espaço nem quebra de linha sobrando e **copiando a chave
+inteira** (a tela do Supabase mostra a chave mascarada com "••••" até você
+revelá-la; copiar assim quebra a chamada ao banco).
+
+Em Settings do serviço, confira **Auto Deploy ligado**: sem isso, enviar ao
+GitHub não publica nada.
+
+Para ver erros, abra os logs do deploy. Falhas do banco aparecem como, por
+exemplo, `sem resposta do banco (ENOTFOUND)`, sem mostrar a chave.
 
 Testes do back-end (usam um Supabase falso, sem chave real): `cd backend; npm test`.
