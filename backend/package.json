@@ -15,5 +15,8 @@
   "dependencies": {
     "express": "^5.3.0"
   },
-  "private": true
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  }
 }

@@ -79,6 +79,10 @@ antes de gravar dados de verdade.
   `{ "valor": "89,05", "descricao": "padaria", "data": "2026-11-24" }` e
   devolve 201. Erros: `campos_invalidos` (400, com a lista em `campos`),
   `json_invalido` (400), `nao_autorizado` (401), `corpo_grande_demais` (413).
+  Regras: `valor` maior que zero, com **até 2 casas** e no máximo
+  9.999.999.999,99 (aceita `89`, `89.05`, `89,05`; recusa `1e3`, `0x10`,
+  `89.055`, `1.234,56`); `descricao` de 1 a 120 caracteres; `data` em
+  `AAAA-MM-DD` de um dia que existe.
 - `GET /transacoes?mes=2025-05`: lançamentos do usuário 1 no mês e os totais
   por tipo. Mês fora do formato `AAAA-MM` dá 400 (`mes_invalido`); falha do
   banco dá 500 (`erro_no_banco`) sem detalhe interno. Detalhes em
@@ -110,3 +114,29 @@ Para ver erros, abra os logs do deploy. Falhas do banco aparecem como, por
 exemplo, `sem resposta do banco (ENOTFOUND)`, sem mostrar a chave.
 
 Testes do back-end (usam um Supabase falso, sem chave real): `cd backend; npm test`.
+
+## Testar no Thunder Client
+
+Extensão do VS Code (`rangav.vscode-thunder-client`). Ela faz as chamadas HTTP
+no lugar do navegador, com cabeçalhos.
+
+1. Clique no ícone do raio na barra lateral e em **New Request**.
+2. Deixe o método em **GET** e cole a URL do back-end:
+   `https://SEU-DOMINIO.up.railway.app/transacoes?mes=2025-05`
+   (ou `http://localhost:3000/transacoes?mes=2025-05` com o back-end local).
+3. Aba **Headers**: nome `x-api-key`, valor = a sua `API_KEY`.
+4. Clique em **Send**. À direita aparecem o status, o tempo e o corpo (JSON).
+
+| Chamada | Esperado |
+|---|---|
+| `GET /health` | 200 |
+| `GET /transacoes?mes=2025-05` com a chave | 200, `lancamentos` e `totais` |
+| o mesmo, sem o cabeçalho ou com chave errada | 401 `nao_autorizado` |
+| `GET /transacoes?mes=2025-13` com a chave | 400 `mes_invalido` |
+| `GET /transacoes?mes=2025-05` com o banco quebrado | 500 `erro_no_banco` |
+
+Para o `POST /lancamentos`: método **POST**, aba **Body > JSON** com
+`{ "valor": "89,05", "descricao": "padaria", "data": "2025-05-10" }` e o mesmo
+cabeçalho `x-api-key`. Dica: em **Env** crie as variáveis `url` e `chave` e use
+`{{url}}` e `{{chave}}` nos pedidos, para trocar entre local e publicado.
+Nunca salve a chave em uma coleção que você vá enviar ao GitHub.

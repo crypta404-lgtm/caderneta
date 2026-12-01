@@ -3,7 +3,9 @@
 
 const { test, before, after, beforeEach } = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const http = require("node:http");
+const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 
@@ -319,5 +321,137 @@ test("banco inalcançável: o log diz o motivo, sem vazar a chave", async () => 
     assert.ok(!fora.log.includes(chave));
   } finally {
     fora.parar();
+  }
+});
+
+// ---------- POST /lancamentos ----------
+
+async function postar(corpo, cabecalhos = {}, servidor = api) {
+  const resposta = await fetch(`${servidor.url}/lancamentos`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-api-key": CHAVE_DA_API, ...cabecalhos },
+    body: typeof corpo === "string" ? corpo : JSON.stringify(corpo),
+  });
+  return { status: resposta.status, corpo: await resposta.json() };
+}
+
+const valido = { valor: "89,05", descricao: "padaria", data: "2025-05-10" };
+
+test("POST: aceita valor em número ou texto, com ponto ou vírgula, até 2 casas", async () => {
+  const aceitos = [
+    ["89.05", 89.05], ["89,05", 89.05], [89.05, 89.05], ["89", 89], [1, 1], ["0,5", 0.5],
+    ["0.01", 0.01], [" 12,30 ", 12.3], ["0.57", 0.57], [9999999999.99, 9999999999.99],
+  ];
+
+  for (const [entrada, esperado] of aceitos) {
+    const { status, corpo } = await postar({ ...valido, valor: entrada });
+    assert.equal(status, 201, `valor ${JSON.stringify(entrada)}`);
+    assert.equal(corpo.valor, esperado, `valor ${JSON.stringify(entrada)}`);
+  }
+});
+
+test("POST: recusa valor que não é dinheiro (zero, negativo, 1e3, 0x10, 3 casas, gigante)", async () => {
+  const recusados = [
+    0, -1, "0", "0,00", "-5", "abc", "", " ", "1e3", "0x10", ".5", "5.", "1.234,56", "1,234", "89.055",
+    89.055, true, null, [5], { a: 1 }, 1e21, "99999999999", 10000000000, "Infinity",
+  ];
+
+  for (const entrada of recusados) {
+    const { status, corpo } = await postar({ ...valido, valor: entrada });
+    assert.equal(status, 400, `valor ${JSON.stringify(entrada)}`);
+    assert.deepEqual(corpo.campos, ["valor"], `valor ${JSON.stringify(entrada)}`);
+  }
+});
+
+test("POST: descrição sem espaços nas pontas, de 1 a 120 caracteres", async () => {
+  const ok = await postar({ ...valido, descricao: "  padaria  " });
+  assert.equal(ok.corpo.descricao, "padaria");
+  assert.equal((await postar({ ...valido, descricao: "a".repeat(120) })).status, 201);
+
+  for (const descricao of ["", "   ", "a".repeat(121), 5, null, ["x"]]) {
+    const { status, corpo } = await postar({ ...valido, descricao });
+    assert.equal(status, 400);
+    assert.deepEqual(corpo.campos, ["descricao"]);
+  }
+});
+
+test("POST: data tem que ser AAAA-MM-DD de um dia que existe", async () => {
+  for (const data of ["2025-02-28", "2024-02-29", "2025-12-31"]) {
+    assert.equal((await postar({ ...valido, data })).status, 201, data);
+  }
+  for (const data of ["2025-02-30", "2025-02-29", "2025-13-01", "25-01-01", "2025-1-1", 20250101, null, ""]) {
+    const { status, corpo } = await postar({ ...valido, data });
+    assert.equal(status, 400, String(data));
+    assert.deepEqual(corpo.campos, ["data"], String(data));
+  }
+});
+
+test("POST: lista todos os campos errados de uma vez, na mesma ordem", async () => {
+  const { status, corpo } = await postar({});
+  assert.equal(status, 400);
+  assert.equal(corpo.erro, "campos_invalidos");
+  assert.deepEqual(corpo.campos, ["valor", "descricao", "data"]);
+});
+
+test("POST: JSON quebrado, corpo grande, sem corpo e sem chave", async () => {
+  const quebrado = await postar("{quebrado");
+  assert.equal(quebrado.status, 400);
+  assert.equal(quebrado.corpo.erro, "json_invalido");
+
+  const grande = await postar({ ...valido, descricao: "a".repeat(20000) });
+  assert.equal(grande.status, 413);
+  assert.equal(grande.corpo.erro, "corpo_grande_demais");
+
+  const semCorpo = await fetch(`${api.url}/lancamentos`, { method: "POST", headers: { "x-api-key": CHAVE_DA_API } });
+  assert.equal(semCorpo.status, 400);
+  assert.deepEqual((await semCorpo.json()).campos, ["valor", "descricao", "data"]);
+
+  assert.equal((await postar(valido, { "x-api-key": "errada" })).status, 401);
+  assert.equal((await postar("{quebrado", { "x-api-key": "errada" })).status, 401); // a chave vem antes do corpo
+});
+
+// ---------- rotas simples e cabeçalhos ----------
+
+test("/health, /status, 404 em JSON e cabeçalhos de segurança", async () => {
+  const saude = await fetch(`${api.url}/health`);
+  assert.deepEqual(await saude.json(), { servico: "financas-claudia", versao: "1.0.0" });
+  assert.equal(saude.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(saude.headers.get("x-powered-by"), null);
+
+  const status = await (await fetch(`${api.url}/status`)).json();
+  assert.equal(status.nome, "financas-claudia");
+  assert.equal(status.hora, new Date(status.hora).toISOString()); // ISO 8601, em UTC
+  assert.ok(Math.abs(Date.now() - new Date(status.hora)) < 5000);
+
+  const naoExiste = await fetch(`${api.url}/nao-existe`);
+  assert.equal(naoExiste.status, 404);
+  assert.deepEqual(await naoExiste.json(), { erro: "rota_nao_encontrada" });
+});
+
+test("SIGTERM: o servidor termina sozinho com código 0, sem travar", { timeout: 15000 }, async () => {
+  // O Windows não manda SIGTERM de verdade: um arquivo carregado antes dispara o sinal dentro do processo.
+  const gatilho = path.join(os.tmpdir(), `gatilho-sigterm-${process.pid}.js`);
+  fs.writeFileSync(gatilho, "setTimeout(() => process.emit('SIGTERM'), 1500);");
+
+  const env = { ...process.env, PORT: String(await portaLivre()) };
+  for (const nome of ["API_KEY", "SUPABASE_URL", "SUPABASE_KEY", "NODE_ENV"]) delete env[nome];
+
+  const filho = spawn(process.execPath, ["--require", gatilho, path.join(__dirname, "index.js")], {
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let log = "";
+  filho.stdout.on("data", (parte) => (log += parte));
+
+  try {
+    const codigo = await new Promise((resolve) => {
+      filho.on("exit", resolve);
+      setTimeout(() => resolve("travou"), 10000);
+    });
+    assert.equal(codigo, 0);
+    assert.match(log, /SIGTERM recebido/);
+  } finally {
+    filho.kill();
+    fs.rmSync(gatilho, { force: true });
   }
 });

@@ -4,3 +4,7 @@ node_modules/
 .env.*.local
 *.log
 .vercel/
+
+# Coleções do Thunder Client podem guardar a chave da API
+thunder-tests/
+.thunder-client/

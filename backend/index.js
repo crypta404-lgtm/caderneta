@@ -8,6 +8,7 @@ const PORTA = Number(process.env.PORT) || 3000;
 // O trim() tira espaço e quebra de linha que vêm junto quando a chave é copiada e colada.
 const API_KEY = (process.env.API_KEY || "").trim();
 const TAMANHO_MAXIMO_DESCRICAO = 120;
+const VALOR_MAXIMO = 9999999999.99; // o maior que cabe em numeric(12,2), a coluna "valor" do banco
 
 // Banco (Supabase). Os dois valores existem só no ambiente: nunca no código, no Git nem no front.
 // SUPABASE_KEY é a chave SECRETA do servidor (sb_secret_...), não a publicável.
@@ -27,6 +28,10 @@ if (!API_KEY && process.env.NODE_ENV === "production") {
 
 const app = express();
 app.disable("x-powered-by");
+app.use((req, res, next) => {
+  res.set("X-Content-Type-Options", "nosniff"); // o navegador não "adivinha" outro tipo para o JSON
+  next();
+});
 
 function resumo(texto) {
   return crypto.createHash("sha256").update(texto).digest();
@@ -43,19 +48,25 @@ function exigirChave(req, res, next) {
   next();
 }
 
-// Aceita número, "89.05" ou "89,05". Devolve null se não for maior que zero.
+// Aceita número, "89", "89.05" ou "89,05": maior que zero, com até 2 casas e que caiba no banco.
+// Recusa "1e3", "0x10", ".5", "1.234,56", "1,234" e "89.055". Devolve null se não servir.
 function lerValor(bruto) {
-  // Sem esta checagem, Number(true) viraria 1 e Number(["5"]) viraria 5.
-  if (typeof bruto !== "number" && typeof bruto !== "string") return null;
+  let numero;
 
-  let texto = bruto;
-  // A vírgula só vale como decimal, com até 2 casas. "1.234,56" e "1,234" são recusados.
-  if (typeof texto === "string" && /^\s*\d+,\d{1,2}\s*$/.test(texto)) {
-    texto = texto.replace(",", ".");
+  if (typeof bruto === "number") {
+    numero = bruto;
+  } else if (typeof bruto === "string" && /^\d+(?:[.,]\d{1,2})?$/.test(bruto.trim())) {
+    numero = Number(bruto.trim().replace(",", "."));
+  } else {
+    return null; // sem isto, Number(true) viraria 1 e Number(["5"]) viraria 5
   }
 
-  const numero = Number(texto);
-  return Number.isFinite(numero) && numero > 0 ? numero : null;
+  const centavos = Math.round(numero * 100);
+  const temMaisDeDuasCasas = Math.abs(centavos / 100 - numero) > 1e-9;
+  if (!Number.isFinite(numero) || temMaisDeDuasCasas) return null;
+
+  const valor = centavos / 100;
+  return valor > 0 && valor <= VALOR_MAXIMO ? valor : null;
 }
 
 // Devolve o texto sem espaços nas pontas, ou null se estiver vazio ou longo demais.
@@ -265,7 +276,7 @@ app.use((erro, req, res, next) => {
   res.status(500).json({ erro: "erro_interno" });
 });
 
-app.listen(PORTA, (erro) => {
+const servidor = app.listen(PORTA, (erro) => {
   if (erro) {
     console.error(`Não foi possível subir na porta ${PORTA}: ${erro.message}`);
     process.exit(1);
@@ -276,8 +287,23 @@ app.listen(PORTA, (erro) => {
   }
   if (!SUPABASE_URL || !SUPABASE_KEY) {
     console.warn("Aviso: SUPABASE_URL e SUPABASE_KEY não definidas. O GET /transacoes vai responder 500.");
-  } else if (!/^[\x21-\x7e]+$/.test(SUPABASE_KEY)) {
+    return;
+  }
+  if (!URL.canParse(SUPABASE_URL)) {
+    console.warn("Aviso: SUPABASE_URL não é um endereço válido (use https://SEU-PROJETO.supabase.co).");
+  }
+  if (!/^[\x21-\x7e]+$/.test(SUPABASE_KEY)) {
     // Sem mostrar o valor: só avisa. Acontece quando a chave é copiada mascarada ("sb_secret_••••").
     console.warn("Aviso: SUPABASE_KEY tem caractere fora do padrão. Recopie a chave inteira.");
   }
 });
+
+// O Railway manda SIGTERM a cada deploy. Termina os pedidos em andamento antes de sair.
+function encerrar(sinal) {
+  console.log(`${sinal} recebido: encerrando.`);
+  servidor.close(() => process.exit(0));
+  servidor.closeIdleConnections();
+  setTimeout(() => process.exit(0), 10_000).unref(); // não espera para sempre por um pedido travado
+}
+process.on("SIGTERM", () => encerrar("SIGTERM"));
+process.on("SIGINT", () => encerrar("SIGINT"));
