@@ -19,6 +19,10 @@ create index if not exists transacoes_usuario_data_idx on public.transacoes (usu
 alter table public.transacoes enable row level security;
 revoke all on public.transacoes from anon, authenticated;
 
+-- Tabelas criadas pelo SQL Editor nem sempre dão acesso ao papel da chave secreta (service_role).
+-- Sem este GRANT, a API responde 500 e o log mostra "banco respondeu 403 42501" (permissão negada).
+grant select, insert, update, delete on public.transacoes to service_role;
+
 -- Dados de exemplo (opcional), para conferir 2025-05.
 -- Esperado: entrada 856.74 e saida 341.43. Os outros dois ficam de fora (outro usuário e outro mês).
 -- insert into public.transacoes (usuario_id, tipo, valor, descricao, data) values
