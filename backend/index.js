@@ -1,11 +1,23 @@
 const crypto = require("node:crypto");
 const express = require("express");
+const { name: NOME, version: VERSAO } = require("./package.json");
 
 // A porta padrão é 3000. Use a variável PORT para trocar (o "next dev" também usa a 3000).
 const PORTA = Number(process.env.PORT) || 3000;
-// Com API_KEY definida, o POST /lancamentos exige o cabeçalho "x-api-key".
+// Com API_KEY definida, o POST /lancamentos e o GET /transacoes exigem o cabeçalho "x-api-key".
 const API_KEY = process.env.API_KEY || "";
 const TAMANHO_MAXIMO_DESCRICAO = 120;
+
+// Banco (Supabase). Os dois valores existem só no ambiente: nunca no código, no Git nem no front.
+// SUPABASE_KEY é a chave SECRETA do servidor (sb_secret_...), não a publicável.
+const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/+$/, "");
+const SUPABASE_KEY = process.env.SUPABASE_KEY || "";
+const TABELA = "transacoes";
+const COLUNAS = "id,tipo,valor,descricao,data";
+const USUARIO_ID = 1; // ainda não há login: a consulta é sempre do usuário 1
+const TAMANHO_PAGINA = 1000; // o Supabase corta respostas grandes, então a leitura é em páginas
+const MAXIMO_PAGINAS = 10;
+const TEMPO_LIMITE_BANCO_MS = 8000;
 
 if (!API_KEY && process.env.NODE_ENV === "production") {
   console.error("Defina API_KEY antes de subir em produção.");
@@ -53,8 +65,117 @@ function lerDescricao(bruta) {
   return texto.length > 0 && texto.length <= TAMANHO_MAXIMO_DESCRICAO ? texto : null;
 }
 
+// Aceita só "AAAA-MM-DD" de um dia que existe. Devolve null no resto.
+function lerData(bruta) {
+  if (typeof bruta !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(bruta)) return null;
+
+  const dia = new Date(`${bruta}T00:00:00Z`);
+  if (Number.isNaN(dia.getTime())) return null;
+  // O JavaScript transforma 30/02 em março. Se o texto mudou, o dia não existe.
+  return dia.toISOString().slice(0, 10) === bruta ? bruta : null;
+}
+
+// Aceita só "AAAA-MM" (anos 1900 a 2099). Devolve { de, ate } com "ate" exclusivo, ou null.
+function limitesDoMes(bruto) {
+  // Se o mes vier repetido (?mes=a&mes=b), o Express entrega uma lista, e não um texto.
+  if (typeof bruto !== "string") return null;
+
+  const partes = /^((?:19|20)\d{2})-(0[1-9]|1[0-2])$/.exec(bruto);
+  if (!partes) return null;
+
+  const ano = Number(partes[1]);
+  const mes = Number(partes[2]);
+  const anoSeguinte = mes === 12 ? ano + 1 : ano;
+  const mesSeguinte = mes === 12 ? 1 : mes + 1;
+
+  return {
+    de: `${partes[1]}-${partes[2]}-01`,
+    ate: `${anoSeguinte}-${String(mesSeguinte).padStart(2, "0")}-01`,
+  };
+}
+
+// Erro de quem fala com o banco. A mensagem vai só para o log, nunca para quem chamou.
+class ErroDoBanco extends Error {}
+
+async function lerPaginaDoBanco({ de, ate }, deslocamento) {
+  const consulta = new URLSearchParams({
+    select: COLUNAS,
+    usuario_id: `eq.${USUARIO_ID}`,
+    order: "data.asc,id.asc",
+    limit: String(TAMANHO_PAGINA),
+    offset: String(deslocamento),
+  });
+  consulta.append("data", `gte.${de}`);
+  consulta.append("data", `lt.${ate}`);
+
+  let resposta;
+  try {
+    resposta = await fetch(`${SUPABASE_URL}/rest/v1/${TABELA}?${consulta}`, {
+      headers: { apikey: SUPABASE_KEY, Accept: "application/json" },
+      signal: AbortSignal.timeout(TEMPO_LIMITE_BANCO_MS),
+    });
+  } catch (erro) {
+    throw new ErroDoBanco(`sem resposta do banco (${erro.name})`);
+  }
+
+  if (!resposta.ok) {
+    // No log entram só o status e o código. O corpo pode ter detalhes internos.
+    const corpo = await resposta.json().catch(() => null);
+    throw new ErroDoBanco(`banco respondeu ${resposta.status} ${corpo?.code ?? ""}`.trim());
+  }
+
+  const linhas = await resposta.json().catch(() => null);
+  if (!Array.isArray(linhas)) throw new ErroDoBanco("resposta do banco fora do formato");
+  return linhas;
+}
+
+function lerLinha(linha) {
+  const valor = Number(linha?.valor);
+  const valido =
+    (linha?.tipo === "entrada" || linha?.tipo === "saida") &&
+    Number.isFinite(valor) &&
+    valor > 0 &&
+    typeof linha.descricao === "string" &&
+    typeof linha.data === "string";
+
+  if (!valido) throw new ErroDoBanco("linha do banco fora do formato");
+  return { id: linha.id, tipo: linha.tipo, valor, descricao: linha.descricao, data: linha.data };
+}
+
+async function buscarTransacoes(limites) {
+  const lancamentos = [];
+
+  for (let pagina = 0; pagina < MAXIMO_PAGINAS; pagina++) {
+    const linhas = await lerPaginaDoBanco(limites, pagina * TAMANHO_PAGINA);
+    lancamentos.push(...linhas.map(lerLinha));
+    if (linhas.length < TAMANHO_PAGINA) return lancamentos;
+  }
+
+  // Passou do limite: melhor falhar do que devolver um mês cortado e totais errados.
+  throw new ErroDoBanco(`mais de ${MAXIMO_PAGINAS * TAMANHO_PAGINA} lançamentos no mês`);
+}
+
+// Soma em centavos para não acumular erro de ponto flutuante (0,1 + 0,2).
+function somarPorTipo(lancamentos) {
+  const centavos = { entrada: 0, saida: 0 };
+  for (const { tipo, valor } of lancamentos) centavos[tipo] += Math.round(valor * 100);
+  return { entrada: centavos.entrada / 100, saida: centavos.saida / 100 };
+}
+
+function responderErroDoBanco(res) {
+  res.status(500).json({
+    erro: "erro_no_banco",
+    mensagem: "Não foi possível consultar as transações agora. Tente de novo em instantes.",
+  });
+}
+
 app.get("/health", (req, res) => {
-  res.status(200).json({ servico: "financas-claudia", versao: "1.0.0" });
+  res.status(200).json({ servico: NOME, versao: VERSAO });
+});
+
+app.get("/status", (req, res) => {
+  // A hora sai em UTC, no formato ISO 8601.
+  res.status(200).json({ nome: NOME, versao: VERSAO, hora: new Date().toISOString() });
 });
 
 // A chave é conferida antes de o corpo do pedido ser lido.
@@ -62,18 +183,50 @@ app.post("/lancamentos", exigirChave, express.json({ limit: "10kb" }), (req, res
   // No Express 5, req.body é undefined quando o pedido não vem como JSON.
   const corpo = req.body || {};
 
-  const valor = lerValor(corpo.valor);
-  if (valor === null) {
-    return res.status(400).json({ erro: "valor_invalido" });
-  }
+  const lancamento = {
+    valor: lerValor(corpo.valor),
+    descricao: lerDescricao(corpo.descricao),
+    data: lerData(corpo.data),
+  };
 
-  const descricao = lerDescricao(corpo.descricao);
-  if (descricao === null) {
-    return res.status(400).json({ erro: "descricao_invalida" });
+  // Confere tudo antes de responder, para listar todos os campos errados de uma vez.
+  const campos = Object.keys(lancamento).filter((campo) => lancamento[campo] === null);
+  if (campos.length > 0) {
+    return res.status(400).json({ erro: "campos_invalidos", campos });
   }
 
   // Ainda não grava em banco: apenas confirma o que recebeu.
-  res.status(201).json({ criado: true, valor, descricao });
+  res.status(201).json({ criado: true, ...lancamento });
+});
+
+app.get("/transacoes", exigirChave, async (req, res) => {
+  res.set("Cache-Control", "no-store"); // são dados financeiros: nada de cache no meio do caminho
+
+  const limites = limitesDoMes(req.query.mes);
+  if (limites === null) {
+    return res.status(400).json({
+      erro: "mes_invalido",
+      mensagem: "Use mes no formato AAAA-MM, por exemplo 2025-05.",
+    });
+  }
+
+  if (!SUPABASE_URL || !SUPABASE_KEY) {
+    console.error("SUPABASE_URL ou SUPABASE_KEY não estão definidas.");
+    return responderErroDoBanco(res);
+  }
+
+  try {
+    const lancamentos = await buscarTransacoes(limites);
+    res.status(200).json({
+      mes: req.query.mes,
+      usuario: USUARIO_ID,
+      lancamentos,
+      totais: somarPorTipo(lancamentos),
+    });
+  } catch (erro) {
+    console.error("Falha ao consultar transações:", erro instanceof ErroDoBanco ? erro.message : erro);
+    responderErroDoBanco(res);
+  }
 });
 
 app.use((req, res) => {
@@ -105,6 +258,9 @@ app.listen(PORTA, (erro) => {
   }
   console.log(`financas-claudia ouvindo em http://localhost:${PORTA}`);
   if (!API_KEY) {
-    console.warn("Aviso: API_KEY não definida. O POST /lancamentos está sem proteção.");
+    console.warn("Aviso: API_KEY não definida. O POST /lancamentos e o GET /transacoes estão sem proteção.");
+  }
+  if (!SUPABASE_URL || !SUPABASE_KEY) {
+    console.warn("Aviso: SUPABASE_URL e SUPABASE_KEY não definidas. O GET /transacoes vai responder 500.");
   }
 });

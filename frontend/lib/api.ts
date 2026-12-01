@@ -5,7 +5,7 @@ const TEMPO_LIMITE_MS = 8000;
 
 export type RespostaDaApi =
   | { ok: true; valor: number; descricao: string }
-  | { ok: false; erro: string };
+  | { ok: false; erro: string; campos?: string[] };
 
 function enderecoDaApi(): string {
   if (process.env.API_URL) return process.env.API_URL.replace(/\/+$/, "");
@@ -16,6 +16,7 @@ function enderecoDaApi(): string {
 export async function enviarLancamento(
   valor: string,
   descricao: string,
+  data: string,
 ): Promise<RespostaDaApi> {
   const base = enderecoDaApi();
   if (!base) return { ok: false, erro: "api_nao_configurada" };
@@ -29,7 +30,7 @@ export async function enviarLancamento(
     const resposta = await fetch(`${base}/lancamentos`, {
       method: "POST",
       headers: cabecalhos,
-      body: JSON.stringify({ valor, descricao }),
+      body: JSON.stringify({ valor, descricao, data }),
       cache: "no-store",
       signal: AbortSignal.timeout(TEMPO_LIMITE_MS),
     });
@@ -47,6 +48,7 @@ export async function enviarLancamento(
     return {
       ok: false,
       erro: typeof corpo?.erro === "string" ? corpo.erro : "resposta_inesperada",
+      campos: Array.isArray(corpo?.campos) ? corpo.campos : undefined,
     };
   } catch (erro) {
     console.error("Falha ao chamar a API:", erro);

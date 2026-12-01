@@ -38,6 +38,11 @@ export default function FormularioLancamento() {
         />
       </label>
 
+      <label className="campo">
+        <span>Data</span>
+        <input name="data" type="date" required defaultValue={digitado?.data ?? ""} />
+      </label>
+
       <button type="submit" className="botao" disabled={enviando}>
         {enviando ? "Enviando…" : "Enviar lançamento"}
       </button>

@@ -33,6 +33,23 @@ npm run dev
 Abra http://localhost:3001. No VS Code, a tarefa **Caderneta: iniciar tudo**
 sobe os dois (depois do `npm install`).
 
+## Go Live do VS Code
+
+O Go Live só entrega arquivos parados e não roda o Next.js. Por isso o
+`index.html` da raiz é uma porta de entrada: com o app ligado, ele abre
+http://localhost:3001; com o app desligado, mostra como ligar e espera.
+
+## Publicação na Vercel
+
+| Projeto | Pasta | Endereço |
+|---|---|---|
+| `financas-claudia` | `backend/` | https://financas-claudia.vercel.app |
+| `caderneta-da-claudia` | `frontend/` | https://caderneta-da-claudia.vercel.app |
+
+O envio para o GitHub **não** publica sozinho. Publique de dentro de cada pasta
+com `npx vercel deploy --prod`. Na primeira vez, rode `node definir-chave.js`
+na raiz para criar a `API_KEY` nos dois projetos. Sem ela, a API não sobe.
+
 ## Como o front fala com o back
 
 O formulário usa uma Server Action: o servidor do Next chama a API.
@@ -57,6 +74,31 @@ antes de gravar dados de verdade.
 ## Rotas da API
 
 - `GET /health`: devolve `{ "servico": "financas-claudia", "versao": "1.0.0" }`
-- `POST /lancamentos`: recebe `{ "valor": "89,05", "descricao": "padaria" }` e
-  devolve 201. Erros: `valor_invalido`, `descricao_invalida`, `json_invalido` (400),
-  `nao_autorizado` (401), `corpo_grande_demais` (413).
+- `GET /status`: devolve `nome`, `versao` e `hora` (UTC, ISO 8601)
+- `POST /lancamentos`: recebe
+  `{ "valor": "89,05", "descricao": "padaria", "data": "2026-11-24" }` e
+  devolve 201. Erros: `campos_invalidos` (400, com a lista em `campos`),
+  `json_invalido` (400), `nao_autorizado` (401), `corpo_grande_demais` (413).
+- `GET /transacoes?mes=2025-05`: lançamentos do usuário 1 no mês e os totais
+  por tipo. Mês fora do formato `AAAA-MM` dá 400 (`mes_invalido`); falha do
+  banco dá 500 (`erro_no_banco`) sem detalhe interno. Detalhes em
+  `backend/spec-transacoes.md`.
+
+## Banco (Supabase) e Railway
+
+`GET /transacoes` lê a tabela `transacoes` (SQL em `backend/transacoes.sql`).
+As chaves ficam **só** em variáveis de ambiente, nunca no código nem no Git:
+
+| Variável | Valor |
+|---|---|
+| `SUPABASE_URL` | `https://SEU-PROJETO.supabase.co` |
+| `SUPABASE_KEY` | chave **secreta** do Supabase (`sb_secret_...`) |
+| `API_KEY` | chave que protege a API |
+| `NODE_ENV` | `production` |
+
+Para publicar no Railway: New Project > Deploy from GitHub repo > `caderneta`.
+No serviço, em Settings, defina **Root Directory = `backend`** e gere um domínio
+em Networking. O Railway define a `PORT` sozinho. Cadastre as variáveis acima
+em Variables.
+
+Testes do back-end (usam um Supabase falso, sem chave real): `cd backend; npm test`.
