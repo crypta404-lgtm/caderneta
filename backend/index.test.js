@@ -45,6 +45,10 @@ function criarBancoFalso() {
     if (modo === "lixo") return json(200, "isto nao e json");
     if (modo === "formato") return json(200, { nao: "e uma lista" });
     if (modo === "linha-ruim") return json(200, [{ id: 1, tipo: "outro", valor: "x", descricao: 1, data: null }]);
+    // A chave publicável é do papel "anon", que não tem acesso à tabela: o Postgres nega com 42501.
+    if (String(req.headers.apikey).startsWith("sb_publishable_")) {
+      return json(403, { code: "42501", message: SEGREDO_INTERNO });
+    }
     if (req.headers.apikey !== CHAVE_DO_BANCO) return json(401, { message: "Invalid API key" });
 
     const usuario = url.searchParams.get("usuario_id");
@@ -321,6 +325,60 @@ test("banco inalcançável: o log diz o motivo, sem vazar a chave", async () => 
     assert.ok(!fora.log.includes(chave));
   } finally {
     fora.parar();
+  }
+});
+
+// ---------- tipo da chave do banco ----------
+
+function jwtDeTeste(role) {
+  const parte = (objeto) => Buffer.from(JSON.stringify(objeto)).toString("base64url");
+  return `${parte({ alg: "HS256" })}.${parte({ role })}.assinatura-falsa`;
+}
+
+test("chave publicável: avisa ao subir e o 403 do banco vira dica no log, sem vazar a chave", async () => {
+  const publicavel = ["sb_", "publishable_ChaveSoDeTeste123"].join(""); // falsa, só para o teste
+  const api3 = await subirApi({
+    API_KEY: CHAVE_DA_API,
+    SUPABASE_URL: `http://127.0.0.1:${portaDoBanco}`,
+    SUPABASE_KEY: publicavel,
+  });
+
+  try {
+    const { status, corpo } = await consultar("?mes=2025-05", { "x-api-key": CHAVE_DA_API }, api3);
+    assert.equal(status, 500);
+    assert.equal(corpo.erro, "erro_no_banco");
+    assert.match(api3.log, /SUPABASE_KEY: chave publicavel/);
+    assert.match(api3.log, /é a chave PUBLICÁVEL/);
+    assert.match(api3.log, /banco respondeu 403 42501 \(permissão negada: a SUPABASE_KEY precisa ser a chave SECRETA/);
+    assert.ok(!api3.log.includes("ChaveSoDeTeste123"));
+    assert.ok(!api3.log.includes(SEGREDO_INTERNO));
+    assert.ok(!JSON.stringify(corpo).includes(SEGREDO_INTERNO));
+  } finally {
+    api3.parar();
+  }
+});
+
+test("tipo da chave: secreta não gera aviso; JWT antigo é reconhecido pelo papel", async () => {
+  const casos = [
+    [["sb_", "secret_ChaveSoDeTeste123"].join(""), "secreta", false], // falsa, só para o teste
+    [jwtDeTeste("service_role"), "secreta", false],
+    [jwtDeTeste("anon"), "publicavel", true],
+    ["qualquer-coisa-sem-formato", "desconhecida", false],
+  ];
+
+  for (const [chave, tipo, avisa] of casos) {
+    const servidor = await subirApi({
+      API_KEY: CHAVE_DA_API,
+      SUPABASE_URL: `http://127.0.0.1:${portaDoBanco}`,
+      SUPABASE_KEY: chave,
+    });
+    try {
+      assert.match(servidor.log, new RegExp(`SUPABASE_KEY: chave ${tipo}\\.`), tipo);
+      assert.equal(servidor.log.includes("é a chave PUBLICÁVEL"), avisa, tipo);
+      assert.ok(!servidor.log.includes(chave), "o log não pode trazer a chave");
+    } finally {
+      servidor.parar();
+    }
   }
 });
 

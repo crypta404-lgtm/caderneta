@@ -109,6 +109,25 @@ function limitesDoMes(bruto) {
 // Erro de quem fala com o banco. A mensagem vai só para o log, nunca para quem chamou.
 class ErroDoBanco extends Error {}
 
+// Diz que tipo de chave é olhando só o começo. Nunca devolve nem registra o valor.
+function tipoDaChave(chave) {
+  if (chave.startsWith("sb_secret_")) return "secreta";
+  if (chave.startsWith("sb_publishable_")) return "publicavel";
+
+  // Chave antiga: um JWT. O papel (role) fica no meio e não é segredo.
+  const partes = chave.split(".");
+  if (partes.length === 3) {
+    try {
+      const { role } = JSON.parse(Buffer.from(partes[1], "base64url").toString());
+      if (role === "service_role") return "secreta";
+      if (role === "anon") return "publicavel";
+    } catch {
+      /* não é um JWT legível */
+    }
+  }
+  return "desconhecida";
+}
+
 // Um motivo curto para o log. Nunca usa erro.message: ele pode trazer o valor da chave.
 function motivoDaFalha(erro) {
   if (erro.name === "TimeoutError" || erro.name === "AbortError") return "tempo esgotado";
@@ -144,9 +163,14 @@ async function lerPaginaDoBanco({ de, ate }, deslocamento) {
   }
 
   if (!resposta.ok) {
-    // No log entram só o status e o código. O corpo pode ter detalhes internos.
+    // No log entram só o status, o código e uma dica. O corpo pode ter detalhes internos.
     const corpo = await resposta.json().catch(() => null);
-    throw new ErroDoBanco(`banco respondeu ${resposta.status} ${corpo?.code ?? ""}`.trim());
+    let dica = "";
+    if (resposta.status === 401) dica = "(chave recusada: confira a SUPABASE_KEY)";
+    if (resposta.status === 403 || corpo?.code === "42501") {
+      dica = "(permissão negada: a SUPABASE_KEY precisa ser a chave SECRETA, não a publicável)";
+    }
+    throw new ErroDoBanco([`banco respondeu ${resposta.status}`, corpo?.code, dica].filter(Boolean).join(" "));
   }
 
   const linhas = await resposta.json().catch(() => null);
@@ -295,6 +319,15 @@ const servidor = app.listen(PORTA, (erro) => {
   if (!/^[\x21-\x7e]+$/.test(SUPABASE_KEY)) {
     // Sem mostrar o valor: só avisa. Acontece quando a chave é copiada mascarada ("sb_secret_••••").
     console.warn("Aviso: SUPABASE_KEY tem caractere fora do padrão. Recopie a chave inteira.");
+  }
+
+  const tipo = tipoDaChave(SUPABASE_KEY);
+  console.log(`SUPABASE_KEY: chave ${tipo}.`);
+  if (tipo === "publicavel") {
+    console.warn(
+      "Aviso: a SUPABASE_KEY é a chave PUBLICÁVEL (anon). O servidor precisa da chave SECRETA " +
+        "(sb_secret_..., ou a service_role): com a publicável o banco responde 403.",
+    );
   }
 });
 
