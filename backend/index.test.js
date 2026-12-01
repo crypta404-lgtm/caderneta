@@ -265,3 +265,59 @@ test("sem SUPABASE_URL/SUPABASE_KEY: mês válido dá 500 próprio, mês inváli
   const invalido = await consultar("?mes=abc", { "x-api-key": CHAVE_DA_API }, semBanco);
   assert.equal(invalido.status, 400);
 });
+
+test("chaves coladas com espaço ou quebra de linha no fim funcionam", async () => {
+  const colado = await subirApi({
+    API_KEY: `${CHAVE_DA_API} `,
+    SUPABASE_URL: ` http://127.0.0.1:${portaDoBanco}/ `,
+    SUPABASE_KEY: `${CHAVE_DO_BANCO}\n`,
+  });
+
+  try {
+    const { status, corpo } = await consultar("?mes=2025-05", { "x-api-key": CHAVE_DA_API }, colado);
+    assert.equal(status, 200);
+    assert.deepEqual(corpo.lancamentos.map((l) => l.id), [1, 2]);
+  } finally {
+    colado.parar();
+  }
+});
+
+test("chave copiada mascarada: avisa ao subir, explica no log e não vaza a chave", async () => {
+  const mascarada = "sb_secret_UIGT9••••";
+  const api2 = await subirApi({
+    API_KEY: CHAVE_DA_API,
+    SUPABASE_URL: `http://127.0.0.1:${portaDoBanco}`,
+    SUPABASE_KEY: mascarada,
+  });
+
+  try {
+    const { status, corpo } = await consultar("?mes=2025-05", { "x-api-key": CHAVE_DA_API }, api2);
+    assert.equal(status, 500);
+    assert.equal(corpo.erro, "erro_no_banco");
+    assert.match(api2.log, /SUPABASE_KEY tem caractere fora do padrão/);
+    assert.match(api2.log, /SUPABASE_KEY com caractere invalido/);
+    assert.ok(!api2.log.includes("UIGT9"));
+  } finally {
+    api2.parar();
+  }
+});
+
+test("banco inalcançável: o log diz o motivo, sem vazar a chave", async () => {
+  const chave = "chave-do-banco-so-de-teste-2";
+  const portaFechada = await portaLivre(); // a porta 1 não serve: o fetch bloqueia ("bad port")
+  const fora = await subirApi({
+    API_KEY: CHAVE_DA_API,
+    SUPABASE_URL: `http://127.0.0.1:${portaFechada}`,
+    SUPABASE_KEY: chave,
+  });
+
+  try {
+    const { status, corpo } = await consultar("?mes=2025-05", { "x-api-key": CHAVE_DA_API }, fora);
+    assert.equal(status, 500);
+    assert.equal(corpo.erro, "erro_no_banco");
+    assert.match(fora.log, /sem resposta do banco \(ECONNREFUSED\)/);
+    assert.ok(!fora.log.includes(chave));
+  } finally {
+    fora.parar();
+  }
+});

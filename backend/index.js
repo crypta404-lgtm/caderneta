@@ -5,13 +5,14 @@ const { name: NOME, version: VERSAO } = require("./package.json");
 // A porta padrão é 3000. Use a variável PORT para trocar (o "next dev" também usa a 3000).
 const PORTA = Number(process.env.PORT) || 3000;
 // Com API_KEY definida, o POST /lancamentos e o GET /transacoes exigem o cabeçalho "x-api-key".
-const API_KEY = process.env.API_KEY || "";
+// O trim() tira espaço e quebra de linha que vêm junto quando a chave é copiada e colada.
+const API_KEY = (process.env.API_KEY || "").trim();
 const TAMANHO_MAXIMO_DESCRICAO = 120;
 
 // Banco (Supabase). Os dois valores existem só no ambiente: nunca no código, no Git nem no front.
 // SUPABASE_KEY é a chave SECRETA do servidor (sb_secret_...), não a publicável.
-const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/+$/, "");
-const SUPABASE_KEY = process.env.SUPABASE_KEY || "";
+const SUPABASE_URL = (process.env.SUPABASE_URL || "").trim().replace(/\/+$/, "");
+const SUPABASE_KEY = (process.env.SUPABASE_KEY || "").trim();
 const TABELA = "transacoes";
 const COLUNAS = "id,tipo,valor,descricao,data";
 const USUARIO_ID = 1; // ainda não há login: a consulta é sempre do usuário 1
@@ -97,6 +98,19 @@ function limitesDoMes(bruto) {
 // Erro de quem fala com o banco. A mensagem vai só para o log, nunca para quem chamou.
 class ErroDoBanco extends Error {}
 
+// Um motivo curto para o log. Nunca usa erro.message: ele pode trazer o valor da chave.
+function motivoDaFalha(erro) {
+  if (erro.name === "TimeoutError" || erro.name === "AbortError") return "tempo esgotado";
+  // ex.: ENOTFOUND, ECONNREFUSED, ERR_INVALID_URL. Na falha de rede o código vem numa lista de erros.
+  const codigo = erro.cause?.code ?? erro.cause?.errors?.find((e) => e.code)?.code;
+  if (codigo) return codigo;
+  // Chave copiada mascarada (com "•") ou com acento: não cabe num cabeçalho HTTP.
+  if (erro instanceof TypeError && /ByteString|header/i.test(erro.message)) {
+    return "SUPABASE_KEY com caractere invalido: recopie a chave inteira";
+  }
+  return erro.name;
+}
+
 async function lerPaginaDoBanco({ de, ate }, deslocamento) {
   const consulta = new URLSearchParams({
     select: COLUNAS,
@@ -115,7 +129,7 @@ async function lerPaginaDoBanco({ de, ate }, deslocamento) {
       signal: AbortSignal.timeout(TEMPO_LIMITE_BANCO_MS),
     });
   } catch (erro) {
-    throw new ErroDoBanco(`sem resposta do banco (${erro.name})`);
+    throw new ErroDoBanco(`sem resposta do banco (${motivoDaFalha(erro)})`);
   }
 
   if (!resposta.ok) {
@@ -262,5 +276,8 @@ app.listen(PORTA, (erro) => {
   }
   if (!SUPABASE_URL || !SUPABASE_KEY) {
     console.warn("Aviso: SUPABASE_URL e SUPABASE_KEY não definidas. O GET /transacoes vai responder 500.");
+  } else if (!/^[\x21-\x7e]+$/.test(SUPABASE_KEY)) {
+    // Sem mostrar o valor: só avisa. Acontece quando a chave é copiada mascarada ("sb_secret_••••").
+    console.warn("Aviso: SUPABASE_KEY tem caractere fora do padrão. Recopie a chave inteira.");
   }
 });
