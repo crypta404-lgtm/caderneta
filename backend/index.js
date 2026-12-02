@@ -295,10 +295,18 @@ app.get("/transacoes", exigirChave, async (req, res) => {
 
 // Confere o segredo ANTES de ler o corpo e sem tocar no banco.
 function exigirSegredoDoTally(req, res, next) {
-  const enviado = req.get("x-tally-secret") || "";
+  const enviado = (req.get("x-tally-secret") || "").trim(); // tira espaço colado junto
   // Sem TALLY_SECRET configurado, recusa tudo: melhor fechado do que aberto.
   const confere = TALLY_SECRET !== "" && crypto.timingSafeEqual(resumo(enviado), resumo(TALLY_SECRET));
-  if (!confere) return res.status(401).json({ erro: "nao_autorizado" });
+  if (!confere) {
+    // Só o motivo e os tamanhos: nunca os valores.
+    const motivo =
+      TALLY_SECRET === "" ? "TALLY_SECRET não está definido no servidor"
+        : enviado === "" ? "o cabeçalho x-tally-secret não chegou (ou veio vazio)"
+          : `o segredo não confere (enviado com ${enviado.length} caracteres, esperado ${TALLY_SECRET.length})`;
+    console.warn(`Webhook do Tally recusado (401): ${motivo}.`);
+    return res.status(401).json({ erro: "nao_autorizado" });
+  }
   next();
 }
 
