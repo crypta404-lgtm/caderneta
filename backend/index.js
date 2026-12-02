@@ -311,10 +311,34 @@ function normalizar(texto) {
     .toLowerCase();
 }
 
+// Lista suspensa: o Tally manda o ID da opção escolhida (["c1354b91-..."]). Troca pelo texto ("entrada").
+function valorDoCampo(campo) {
+  const valor = campo?.value;
+  if (!Array.isArray(valor)) return valor;
+
+  const textos = valor.map((id) => campo.options?.find((opcao) => opcao.id === id)?.text ?? id);
+  return textos.length === 1 ? textos[0] : textos;
+}
+
+// "entrada" ou "saida" (com ou sem acento). Sem o campo no formulário, vale "saida". Outro texto: null.
+function lerTipoDoTally(campos) {
+  const bruto = campos["tipo de lancamento"] ?? campos.tipo;
+  if (bruto === undefined) return "saida";
+  const tipo = normalizar(bruto);
+  return tipo === "entrada" || tipo === "saida" ? tipo : null;
+}
+
+// Quando o formulário não tem campo de data, vale o dia do envio, no horário de Brasília.
+function dataDoEnvio(criadoEm) {
+  const momento = new Date(criadoEm);
+  if (typeof criadoEm !== "string" || Number.isNaN(momento.getTime())) return null;
+  return momento.toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" }); // AAAA-MM-DD
+}
+
 // Aceita os dois formatos de "fields": um objeto { valor: "..." } ou a lista { label, value } que o Tally manda.
 function lerCamposDoTally(campos) {
   if (Array.isArray(campos)) {
-    return Object.fromEntries(campos.map((campo) => [normalizar(campo?.label ?? campo?.key), campo?.value]));
+    return Object.fromEntries(campos.map((campo) => [normalizar(campo?.label ?? campo?.key), valorDoCampo(campo)]));
   }
   if (campos && typeof campos === "object") {
     return Object.fromEntries(Object.entries(campos).map(([nome, valor]) => [normalizar(nome), valor]));
@@ -356,11 +380,13 @@ app.post("/webhooks/tally", exigirSegredoDoTally, express.json({ limit: "50kb" }
   const lancamento = {
     valor: lerValorDoTally(campos.valor),
     descricao: lerDescricao(campos.descricao),
-    data: lerDataDoTally(campos.data),
+    data: campos.data === undefined ? dataDoEnvio(dados?.createdAt) : lerDataDoTally(campos.data),
   };
+  const tipo = lerTipoDoTally(campos);
   const submissao = lerSubmissionId(dados?.submissionId);
 
   const invalidos = Object.keys(lancamento).filter((campo) => lancamento[campo] === null);
+  if (tipo === null) invalidos.push("tipo");
   if (submissao === null) invalidos.unshift("submissionId");
   if (invalidos.length > 0) {
     return res.status(400).json({ erro: "campos_invalidos", campos: invalidos });
@@ -378,7 +404,7 @@ app.post("/webhooks/tally", exigirSegredoDoTally, express.json({ limit: "50kb" }
     const { data: inseridos, error } = await supabase
       .from(TABELA)
       .upsert(
-        { usuario_id: USUARIO_ID, tipo: "saida", ...lancamento, submissao_tally: submissao },
+        { usuario_id: USUARIO_ID, tipo, ...lancamento, submissao_tally: submissao },
         { onConflict: "submissao_tally", ignoreDuplicates: true },
       )
       .select("id");

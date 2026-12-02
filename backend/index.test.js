@@ -673,6 +673,41 @@ test("Tally: aceita o formato real, em que fields é uma lista com label e value
   assert.equal(pedidos[0].corpo.descricao, "mercado do mes");
 });
 
+test("Tally: o JSON real do formulário (sem data, tipo em lista suspensa) é gravado", async () => {
+  const real = {
+    eventType: "FORM_RESPONSE",
+    data: {
+      submissionId: "rDX8EgM",
+      createdAt: "2026-12-02T00:50:19.000Z", // 21h50 de 01/12 em Brasília
+      fields: [
+        { key: "q1", label: "email", type: "INPUT_EMAIL", value: "kaueleo61@gmail.com" },
+        {
+          key: "q2", label: "tipo de lançamento", type: "DROPDOWN", value: ["id-entrada"],
+          options: [{ id: "id-entrada", text: "entrada" }, { id: "id-saida", text: "saida" }],
+        },
+        { key: "q3", label: "valor", type: "INPUT_NUMBER", value: 1000 },
+        { key: "q4", label: "descriçao", type: "INPUT_TEXT", value: "ganhei " },
+      ],
+    },
+  };
+
+  const { status, corpo } = await enviarTally(real);
+  assert.deepEqual([status, corpo], [201, { duplicado: false }]);
+  assert.deepEqual(pedidos[0].corpo, {
+    usuario_id: 1, tipo: "entrada", valor: 1000, descricao: "ganhei", data: "2026-12-01", submissao_tally: "rDX8EgM",
+  });
+
+  real.data.fields[1].value = ["id-saida"];
+  real.data.submissionId = "rDX8EgN";
+  await enviarTally(real);
+  assert.equal(pedidos[1].corpo.tipo, "saida");
+
+  real.data.fields[1].value = ["id-que-nao-existe"];
+  real.data.submissionId = "rDX8EgO";
+  const invalido = await enviarTally(real);
+  assert.deepEqual([invalido.status, invalido.corpo.campos], [400, ["tipo"]]);
+});
+
 test("Tally: conversão do valor ('1.250,80' vira 1250.8) e recusa de formatos ambíguos", async () => {
   const aceitos = [
     ["1.250,80", 1250.8], ["89,05", 89.05], ["1250,80", 1250.8], ["R$ 1.250,80", 1250.8], ["1.250", 1250],
