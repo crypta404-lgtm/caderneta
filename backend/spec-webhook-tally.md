@@ -6,7 +6,7 @@ Recebe, por webhook, as respostas de um formulário do Tally e grava cada uma co
 
 | Onde | O quê |
 |---|---|
-| Cabeçalho `x-tally-secret` | Igual à variável `TALLY_SECRET` do servidor. Sem isso, 401 |
+| Cabeçalho `x-tally-secret` | Igual à variável `TALLY_SECRET` do servidor. Se `TALLY_SECRET` não existir, o webhook fica aberto (sem checagem) |
 | Corpo (JSON) | `{ "data": { "submissionId": "sub_7f3a9c12", "fields": { ... } } }` |
 
 `fields` pode ser um objeto (`{ "valor": "1.250,80", ... }`) ou a lista que o Tally de fato manda
@@ -35,7 +35,7 @@ Uma linha em `transacoes`: `usuario_id = 1`, `tipo = 'saida'`, `valor`, `descric
 |---|---|---|
 | Gravou | 201 | `{ "duplicado": false }` |
 | Reenvio do mesmo `submissionId` | 200 | `{ "duplicado": true }` |
-| Segredo ausente, errado, ou `TALLY_SECRET` não configurado | 401 | `{ "erro": "nao_autorizado" }` |
+| Segredo ausente ou errado (só quando `TALLY_SECRET` existe) | 401 | `{ "erro": "nao_autorizado" }` |
 | Campo fora do formato (`submissionId`, `valor`, `descricao`, `data`) | 400 | `{ "erro": "campos_invalidos", "campos": [...] }` |
 | JSON quebrado / corpo maior que 50 KB | 400 / 413 | `json_invalido` / `corpo_grande_demais` |
 | Banco fora do ar, lento ou recusando | 500 | `{ "erro": "erro_no_banco", "mensagem": "..." }`, sem detalhe interno |

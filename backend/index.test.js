@@ -581,7 +581,7 @@ test("Tally: sem o segredo certo é 401, antes de ler o corpo e sem tocar no ban
   assert.equal(pedidos.length, 0);
 });
 
-test("Tally: sem TALLY_SECRET configurado, recusa tudo (fechado por padrão)", async () => {
+test("Tally: sem TALLY_SECRET configurado, o webhook fica aberto (e avisa no log)", async () => {
   const semSegredo = await subirApi({
     API_KEY: CHAVE_DA_API,
     SUPABASE_URL: `http://127.0.0.1:${portaDoBanco}`,
@@ -589,11 +589,11 @@ test("Tally: sem TALLY_SECRET configurado, recusa tudo (fechado por padrão)", a
   });
 
   try {
-    for (const cabecalhos of [{ "x-tally-secret": SEGREDO_TALLY }, { "x-tally-secret": "" }, {}]) {
-      assert.equal((await enviarTally(envioTally(), cabecalhos, semSegredo)).status, 401);
+    for (const cabecalhos of [{ "x-tally-secret": "qualquer" }, {}]) {
+      const { status, corpo } = await enviarTally(envioTally(), cabecalhos, semSegredo);
+      assert.deepEqual([status, corpo], [201, { duplicado: false }]);
     }
-    assert.match(semSegredo.log, /TALLY_SECRET não definido/);
-    assert.equal(pedidos.length, 0);
+    assert.match(semSegredo.log, /TALLY_SECRET não definido.*ABERTO/);
   } finally {
     semSegredo.parar();
   }

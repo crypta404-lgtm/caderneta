@@ -295,15 +295,15 @@ app.get("/transacoes", exigirChave, async (req, res) => {
 
 // Confere o segredo ANTES de ler o corpo e sem tocar no banco.
 function exigirSegredoDoTally(req, res, next) {
+  if (!TALLY_SECRET) return next(); // sem segredo configurado, o webhook fica aberto (defina TALLY_SECRET para proteger)
+
   const enviado = (req.get("x-tally-secret") || "").trim(); // tira espaço colado junto
-  // Sem TALLY_SECRET configurado, recusa tudo: melhor fechado do que aberto.
-  const confere = TALLY_SECRET !== "" && crypto.timingSafeEqual(resumo(enviado), resumo(TALLY_SECRET));
+  const confere = crypto.timingSafeEqual(resumo(enviado), resumo(TALLY_SECRET));
   if (!confere) {
     // Só o motivo e os tamanhos: nunca os valores.
     const motivo =
-      TALLY_SECRET === "" ? "TALLY_SECRET não está definido no servidor"
-        : enviado === "" ? "o cabeçalho x-tally-secret não chegou (ou veio vazio)"
-          : `o segredo não confere (enviado com ${enviado.length} caracteres, esperado ${TALLY_SECRET.length})`;
+      enviado === "" ? "o cabeçalho x-tally-secret não chegou (ou veio vazio)"
+        : `o segredo não confere (enviado com ${enviado.length} caracteres, esperado ${TALLY_SECRET.length})`;
     console.warn(`Webhook do Tally recusado (401): ${motivo}.`);
     return res.status(401).json({ erro: "nao_autorizado" });
   }
@@ -463,7 +463,7 @@ const servidor = app.listen(PORTA, (erro) => {
     console.warn("Aviso: API_KEY não definida. O POST /lancamentos e o GET /transacoes estão sem proteção.");
   }
   if (!TALLY_SECRET) {
-    console.warn("Aviso: TALLY_SECRET não definido. O POST /webhooks/tally vai recusar tudo com 401.");
+    console.warn("Aviso: TALLY_SECRET não definido. O POST /webhooks/tally está ABERTO: qualquer um com o endereço grava lançamentos.");
   }
   if (!SUPABASE_URL || !SUPABASE_KEY) {
     console.warn("Aviso: SUPABASE_URL e SUPABASE_KEY não definidas. O GET /transacoes vai responder 500.");
