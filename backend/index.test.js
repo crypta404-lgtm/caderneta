@@ -12,6 +12,7 @@ const { spawn } = require("node:child_process");
 const CHAVE_DA_API = "chave-da-api-so-de-teste";
 const CHAVE_DO_BANCO = "chave-do-banco-so-de-teste";
 const SEGREDO_INTERNO = "tabela_secreta host=db.interno.exemplo";
+const SEGREDO_TALLY = "segredo-do-tally-so-de-teste";
 
 const BASE = [
   { id: 1, usuario_id: 1, tipo: "saida", valor: 341.43, descricao: "mercado do mes", data: "2025-05-01" },
@@ -32,7 +33,8 @@ let portaDoBanco;
 function criarBancoFalso() {
   return http.createServer((req, res) => {
     const url = new URL(req.url, "http://banco.falso");
-    pedidos.push({ chave: req.headers.apikey, consulta: url.search });
+    const pedido = { metodo: req.method, chave: req.headers.apikey, consulta: url.search, prefer: req.headers.prefer };
+    pedidos.push(pedido);
 
     const json = (status, corpo) => {
       res.writeHead(status, { "content-type": "application/json" });
@@ -50,6 +52,28 @@ function criarBancoFalso() {
       return json(403, { code: "42501", message: SEGREDO_INTERNO });
     }
     if (req.headers.apikey !== CHAVE_DO_BANCO) return json(401, { message: "Invalid API key" });
+
+    if (req.method === "POST") {
+      // Imita o upsert do PostgREST: o índice único em submissao_tally é decidido pelo banco, de uma vez só.
+      let texto = "";
+      req.on("data", (parte) => (texto += parte));
+      req.on("end", () => {
+        const novo = JSON.parse(texto);
+        pedido.corpo = novo;
+
+        const ignorar =
+          String(req.headers.prefer).includes("resolution=ignore-duplicates") &&
+          url.searchParams.get("on_conflict") === "submissao_tally";
+        const jaExiste = linhas.some((l) => l.submissao_tally && l.submissao_tally === novo.submissao_tally);
+
+        if (jaExiste) return ignorar ? json(201, []) : json(409, { code: "23505", message: SEGREDO_INTERNO });
+
+        const id = Math.max(0, ...linhas.map((l) => l.id)) + 1;
+        linhas.push({ id, ...novo });
+        json(201, [{ id }]);
+      });
+      return;
+    }
 
     const usuario = url.searchParams.get("usuario_id");
     const [gte, lt] = url.searchParams.getAll("data").map((filtro) => filtro.split(".")[1]);
@@ -113,10 +137,11 @@ before(async () => {
 
   api = await subirApi({
     API_KEY: CHAVE_DA_API,
+    TALLY_SECRET: SEGREDO_TALLY,
     SUPABASE_URL: `http://127.0.0.1:${portaDoBanco}`,
     SUPABASE_KEY: CHAVE_DO_BANCO,
   });
-  semBanco = await subirApi({ API_KEY: CHAVE_DA_API });
+  semBanco = await subirApi({ API_KEY: CHAVE_DA_API, TALLY_SECRET: SEGREDO_TALLY });
 });
 
 after(() => {
@@ -512,4 +537,242 @@ test("SIGTERM: o servidor termina sozinho com código 0, sem travar", { timeout:
     filho.kill();
     fs.rmSync(gatilho, { force: true });
   }
+});
+
+// ---------- POST /webhooks/tally ----------
+
+async function enviarTally(corpo, cabecalhos = { "x-tally-secret": SEGREDO_TALLY }, servidor = api) {
+  const resposta = await fetch(`${servidor.url}/webhooks/tally`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...cabecalhos },
+    body: typeof corpo === "string" ? corpo : JSON.stringify(corpo),
+  });
+  return { status: resposta.status, corpo: await resposta.json() };
+}
+
+let contadorDeEnvios = 0;
+// O envio do pedido: submissionId e os campos do formulário. Cada chamada usa um submissionId novo,
+// a não ser que o teste passe um.
+function envioTally(campos = {}, submissionId = `sub_teste_${++contadorDeEnvios}`) {
+  return {
+    data: {
+      submissionId,
+      fields: { email: "claudia@exemplo.com.br", valor: "1.250,80", data: "05/05/2025", descricao: "mercado do mes", ...campos },
+    },
+  };
+}
+
+test("Tally: sem o segredo certo é 401, antes de ler o corpo e sem tocar no banco", async () => {
+  const cabecalhosErrados = [
+    {},
+    { "x-tally-secret": "" },
+    { "x-tally-secret": "x".repeat(SEGREDO_TALLY.length) }, // mesmo tamanho, outro conteúdo
+    { "x-tally-secret": `${SEGREDO_TALLY}a` },
+    { "x-tally-secret": SEGREDO_TALLY.slice(0, -1) },
+    { "x-api-key": CHAVE_DA_API }, // a chave da API não vale para o webhook
+  ];
+
+  for (const cabecalhos of cabecalhosErrados) {
+    const { status, corpo } = await enviarTally(envioTally(), cabecalhos);
+    assert.equal(status, 401, JSON.stringify(cabecalhos));
+    assert.deepEqual(corpo, { erro: "nao_autorizado" });
+  }
+  assert.equal((await enviarTally("{quebrado", {})).status, 401); // o segredo vem antes do JSON
+  assert.equal(pedidos.length, 0);
+});
+
+test("Tally: sem TALLY_SECRET configurado, recusa tudo (fechado por padrão)", async () => {
+  const semSegredo = await subirApi({
+    API_KEY: CHAVE_DA_API,
+    SUPABASE_URL: `http://127.0.0.1:${portaDoBanco}`,
+    SUPABASE_KEY: CHAVE_DO_BANCO,
+  });
+
+  try {
+    for (const cabecalhos of [{ "x-tally-secret": SEGREDO_TALLY }, { "x-tally-secret": "" }, {}]) {
+      assert.equal((await enviarTally(envioTally(), cabecalhos, semSegredo)).status, 401);
+    }
+    assert.match(semSegredo.log, /TALLY_SECRET não definido/);
+    assert.equal(pedidos.length, 0);
+  } finally {
+    semSegredo.parar();
+  }
+});
+
+test("Tally: o envio do pedido vira um lançamento de saída, com valor e data convertidos", async () => {
+  const { status, corpo } = await enviarTally(envioTally({}, "sub_7f3a9c12"));
+
+  assert.equal(status, 201);
+  assert.deepEqual(corpo, { duplicado: false });
+  assert.equal(pedidos.length, 1);
+
+  const [pedido] = pedidos;
+  assert.equal(pedido.metodo, "POST");
+  assert.match(pedido.consulta, /on_conflict=submissao_tally/);
+  assert.match(pedido.prefer, /resolution=ignore-duplicates/);
+  // O e-mail não é gravado: a tabela não tem essa coluna.
+  assert.deepEqual(pedido.corpo, {
+    usuario_id: 1,
+    tipo: "saida",
+    valor: 1250.8,
+    descricao: "mercado do mes",
+    data: "2025-05-05",
+    submissao_tally: "sub_7f3a9c12",
+  });
+  assert.ok(!api.log.includes("claudia@exemplo"), "o e-mail não pode ir para o log");
+});
+
+test("Tally: o mesmo submissionId nunca vira dois lançamentos, e nunca há select antes do insert", async () => {
+  const envio = envioTally({}, "sub_reenvio");
+
+  const primeiro = await enviarTally(envio);
+  const segundo = await enviarTally(envio);
+  const terceiro = await enviarTally(envio);
+
+  assert.deepEqual([primeiro.status, primeiro.corpo], [201, { duplicado: false }]);
+  assert.deepEqual([segundo.status, segundo.corpo], [200, { duplicado: true }]);
+  assert.deepEqual([terceiro.status, terceiro.corpo], [200, { duplicado: true }]);
+
+  assert.equal(linhas.filter((l) => l.submissao_tally === "sub_reenvio").length, 1);
+  assert.equal(pedidos.length, 3);
+  assert.ok(pedidos.every((p) => p.metodo === "POST"), "só gravações: nenhuma consulta antes");
+});
+
+test("Tally: seis envios ao mesmo tempo do mesmo submissionId geram um só lançamento", async () => {
+  const envio = envioTally({}, "sub_corrida");
+  const respostas = await Promise.all(Array.from({ length: 6 }, () => enviarTally(envio)));
+
+  assert.equal(respostas.filter((r) => r.corpo.duplicado === false).length, 1);
+  assert.equal(respostas.filter((r) => r.corpo.duplicado === true).length, 5);
+  assert.equal(linhas.filter((l) => l.submissao_tally === "sub_corrida").length, 1);
+});
+
+test("Tally: submissionIds diferentes viram lançamentos diferentes", async () => {
+  await enviarTally(envioTally({}, "sub_a"));
+  await enviarTally(envioTally({}, "sub_b"));
+  assert.equal(linhas.filter((l) => l.submissao_tally).length, 2);
+});
+
+test("Tally: aceita o formato real, em que fields é uma lista com label e value", async () => {
+  const { status, corpo } = await enviarTally({
+    eventType: "FORM_RESPONSE",
+    data: {
+      submissionId: "sub_formato_real",
+      fields: [
+        { key: "question_a", label: "E-mail", type: "INPUT_EMAIL", value: "claudia@exemplo.com.br" },
+        { key: "question_b", label: "Valor", type: "INPUT_NUMBER", value: 1250.8 },
+        { key: "question_c", label: "Data", type: "INPUT_DATE", value: "2025-05-05" },
+        { key: "question_d", label: "Descrição", type: "INPUT_TEXT", value: "mercado do mes" },
+      ],
+    },
+  });
+
+  assert.deepEqual([status, corpo], [201, { duplicado: false }]);
+  assert.deepEqual(pedidos[0].corpo.valor, 1250.8);
+  assert.equal(pedidos[0].corpo.data, "2025-05-05");
+  assert.equal(pedidos[0].corpo.descricao, "mercado do mes");
+});
+
+test("Tally: conversão do valor ('1.250,80' vira 1250.8) e recusa de formatos ambíguos", async () => {
+  const aceitos = [
+    ["1.250,80", 1250.8], ["89,05", 89.05], ["1250,80", 1250.8], ["R$ 1.250,80", 1250.8], ["1.250", 1250],
+    ["10", 10], ["0,5", 0.5], ["1.250.000,00", 1250000], [1250.8, 1250.8], ["89.05", 89.05],
+  ];
+  for (const [entrada, esperado] of aceitos) {
+    const { status } = await enviarTally(envioTally({ valor: entrada }));
+    assert.equal(status, 201, `valor ${JSON.stringify(entrada)}`);
+    assert.equal(pedidos.at(-1).corpo.valor, esperado, `valor ${JSON.stringify(entrada)}`);
+  }
+
+  pedidos = [];
+  for (const entrada of ["1,250.80", "abc", "0,00", "", "1.25.0", "1.250,805", "-5", "1e3", null, true, ["1"]]) {
+    const { status, corpo } = await enviarTally(envioTally({ valor: entrada }));
+    assert.equal(status, 400, `valor ${JSON.stringify(entrada)}`);
+    assert.deepEqual(corpo.campos, ["valor"], `valor ${JSON.stringify(entrada)}`);
+  }
+  assert.equal(pedidos.length, 0);
+});
+
+test("Tally: conversão da data ('05/05/2025' vira 2025-05-05) e recusa de dias que não existem", async () => {
+  for (const [entrada, esperado] of [["05/05/2025", "2025-05-05"], ["29/02/2024", "2024-02-29"], ["2025-05-05", "2025-05-05"]]) {
+    const { status } = await enviarTally(envioTally({ data: entrada }));
+    assert.equal(status, 201, entrada);
+    assert.equal(pedidos.at(-1).corpo.data, esperado, entrada);
+  }
+
+  pedidos = [];
+  for (const entrada of ["31/04/2025", "29/02/2025", "5/5/2025", "2025/05/05", "05-05-2025", "32/01/2025", "", 20250505, null]) {
+    const { status, corpo } = await enviarTally(envioTally({ data: entrada }));
+    assert.equal(status, 400, `data ${JSON.stringify(entrada)}`);
+    assert.deepEqual(corpo.campos, ["data"], `data ${JSON.stringify(entrada)}`);
+  }
+  assert.equal(pedidos.length, 0);
+});
+
+test("Tally: descrição e submissionId inválidos dão 400 e não chegam ao banco", async () => {
+  const semDescricao = await enviarTally(envioTally({ descricao: "" }));
+  assert.deepEqual([semDescricao.status, semDescricao.corpo.campos], [400, ["descricao"]]);
+
+  for (const submissionId of [undefined, "", "sub com espaço", "a".repeat(101), 123, null, "sub;drop"]) {
+    const envio = envioTally();
+    if (submissionId === undefined) delete envio.data.submissionId; // o padrão do helper geraria um id válido
+    else envio.data.submissionId = submissionId;
+
+    const { status, corpo } = await enviarTally(envio);
+    assert.equal(status, 400, `submissionId ${JSON.stringify(submissionId)}`);
+    assert.deepEqual(corpo.campos, ["submissionId"], `submissionId ${JSON.stringify(submissionId)}`);
+  }
+
+  const tudoErrado = await enviarTally({ data: { fields: {} } });
+  assert.deepEqual(tudoErrado.corpo.campos, ["submissionId", "valor", "descricao", "data"]);
+  assert.equal((await enviarTally({})).status, 400);
+  assert.equal(pedidos.length, 0);
+});
+
+test("Tally: JSON quebrado e corpo grande com o segredo certo", async () => {
+  const quebrado = await enviarTally("{quebrado");
+  assert.deepEqual([quebrado.status, quebrado.corpo.erro], [400, "json_invalido"]);
+
+  const grande = await enviarTally(envioTally({ descricao: "a".repeat(80000) }));
+  assert.deepEqual([grande.status, grande.corpo.erro], [413, "corpo_grande_demais"]);
+  assert.equal(pedidos.length, 0);
+});
+
+test("Tally: falha do banco vira 500 com mensagem própria, sem vazar detalhe nem chave", async () => {
+  for (const defeito of ["erro", "derruba", "lixo"]) {
+    modo = defeito;
+    const { status, corpo } = await enviarTally(envioTally());
+    assert.equal(status, 500, defeito);
+    assert.equal(corpo.erro, "erro_no_banco", defeito);
+
+    const texto = JSON.stringify(corpo);
+    for (const proibido of [SEGREDO_INTERNO, "XX000", CHAVE_DO_BANCO, "127.0.0.1", String(portaDoBanco)]) {
+      assert.ok(!texto.includes(proibido), `${defeito}: a resposta vazou "${proibido}"`);
+    }
+  }
+
+  assert.match(api.log, /Falha ao gravar o envio do Tally: banco respondeu XX000/);
+  assert.ok(!api.log.includes(SEGREDO_INTERNO));
+  assert.ok(!api.log.includes(CHAVE_DO_BANCO));
+});
+
+test("Tally: sem SUPABASE_URL/SUPABASE_KEY dá 500 próprio, mas o 401 e o 400 continuam", async () => {
+  const sem = await subirApi({ API_KEY: CHAVE_DA_API, TALLY_SECRET: SEGREDO_TALLY });
+
+  try {
+    assert.equal((await enviarTally(envioTally(), { "x-tally-secret": SEGREDO_TALLY }, sem)).status, 500);
+    assert.equal((await enviarTally(envioTally({ valor: "abc" }), { "x-tally-secret": SEGREDO_TALLY }, sem)).status, 400);
+    assert.equal((await enviarTally(envioTally(), {}, sem)).status, 401);
+  } finally {
+    sem.parar();
+  }
+});
+
+test("Tally: o lançamento gravado aparece no GET /transacoes do mês, com o total de saída somado", async () => {
+  await enviarTally(envioTally({}, "sub_ponta_a_ponta"));
+
+  const { status, corpo } = await consultar("?mes=2025-05");
+  assert.equal(status, 200);
+  assert.ok(corpo.lancamentos.some((l) => l.descricao === "mercado do mes" && l.valor === 1250.8 && l.data === "2025-05-05"));
+  assert.equal(corpo.totais.saida, 1592.23); // 341,43 que já existiam + 1.250,80 do Tally
 });

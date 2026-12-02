@@ -88,6 +88,13 @@ antes de gravar dados de verdade.
   banco dá 500 (`erro_no_banco`) sem detalhe interno. Detalhes em
   `backend/spec-transacoes.md`.
 
+- `POST /webhooks/tally`: recebe as respostas de um formulário do Tally e grava
+  cada uma como lançamento de **saída**. Exige o cabeçalho `x-tally-secret`
+  (igual a `TALLY_SECRET`); converte `"1.250,80"` em `1250.8` e `"05/05/2025"`
+  em `2025-05-05`; o mesmo `submissionId` nunca vira dois lançamentos (201
+  `{ "duplicado": false }`, depois 200 `{ "duplicado": true }`). Detalhes em
+  `backend/spec-webhook-tally.md`.
+
 ## Banco (Supabase) e Railway
 
 `GET /transacoes` lê a tabela `transacoes` (SQL em `backend/transacoes.sql`).
@@ -98,6 +105,7 @@ As chaves ficam **só** em variáveis de ambiente, nunca no código nem no Git:
 | `SUPABASE_URL` | `https://SEU-PROJETO.supabase.co` |
 | `SUPABASE_KEY` | chave **secreta** do Supabase (`sb_secret_...`) |
 | `API_KEY` | chave que protege a API |
+| `TALLY_SECRET` | segredo do webhook do Tally (o mesmo valor vai no cabeçalho `x-tally-secret`) |
 | `NODE_ENV` | `production` |
 
 Para publicar no Railway: New Project > Deploy from GitHub repo > `caderneta`.
@@ -112,6 +120,10 @@ GitHub não publica nada.
 
 Para ver erros, abra os logs do deploy. Falhas do banco aparecem como, por
 exemplo, `sem resposta do banco (ENOTFOUND)`, sem mostrar a chave.
+
+Para o webhook do Tally, rode também no SQL Editor as duas linhas de
+`submissao_tally` do `transacoes.sql` (coluna e índice único). O back-end exige
+**Node 22 ou mais** (`@supabase/supabase-js`).
 
 Testes do back-end (usam um Supabase falso, sem chave real): `cd backend; npm test`.
 

@@ -1,5 +1,6 @@
 const crypto = require("node:crypto");
 const express = require("express");
+const { createClient } = require("@supabase/supabase-js");
 const { name: NOME, version: VERSAO } = require("./package.json");
 
 // A porta padrão é 3000. Use a variável PORT para trocar (o "next dev" também usa a 3000).
@@ -20,6 +21,21 @@ const USUARIO_ID = 1; // ainda não há login: a consulta é sempre do usuário 
 const TAMANHO_PAGINA = 1000; // o Supabase corta respostas grandes, então a leitura é em páginas
 const MAXIMO_PAGINAS = 10;
 const TEMPO_LIMITE_BANCO_MS = 8000;
+
+// Webhook do Tally: o formulário manda este segredo no cabeçalho "x-tally-secret".
+const TALLY_SECRET = (process.env.TALLY_SECRET || "").trim();
+
+// Cliente do Supabase, usado para gravar o que chega do Tally. Sem login de usuário: só a chave do servidor.
+const supabase =
+  SUPABASE_URL && SUPABASE_KEY && URL.canParse(SUPABASE_URL)
+    ? createClient(SUPABASE_URL, SUPABASE_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false },
+        global: {
+          fetch: (entrada, opcoes) =>
+            fetch(entrada, { ...opcoes, signal: AbortSignal.timeout(TEMPO_LIMITE_BANCO_MS) }),
+        },
+      })
+    : null;
 
 if (!API_KEY && process.env.NODE_ENV === "production") {
   console.error("Defina API_KEY antes de subir em produção.");
@@ -211,11 +227,8 @@ function somarPorTipo(lancamentos) {
   return { entrada: centavos.entrada / 100, saida: centavos.saida / 100 };
 }
 
-function responderErroDoBanco(res) {
-  res.status(500).json({
-    erro: "erro_no_banco",
-    mensagem: "Não foi possível consultar as transações agora. Tente de novo em instantes.",
-  });
+function responderErroDoBanco(res, mensagem = "Não foi possível consultar as transações agora. Tente de novo em instantes.") {
+  res.status(500).json({ erro: "erro_no_banco", mensagem });
 }
 
 app.get("/health", (req, res) => {
@@ -278,6 +291,112 @@ app.get("/transacoes", exigirChave, async (req, res) => {
   }
 });
 
+// ---------- Webhook do Tally ----------
+
+// Confere o segredo ANTES de ler o corpo e sem tocar no banco.
+function exigirSegredoDoTally(req, res, next) {
+  const enviado = req.get("x-tally-secret") || "";
+  // Sem TALLY_SECRET configurado, recusa tudo: melhor fechado do que aberto.
+  const confere = TALLY_SECRET !== "" && crypto.timingSafeEqual(resumo(enviado), resumo(TALLY_SECRET));
+  if (!confere) return res.status(401).json({ erro: "nao_autorizado" });
+  next();
+}
+
+// "Descrição" e " descricao " viram "descricao", para casar o nome do campo sem se importar com acento.
+function normalizar(texto) {
+  return String(texto ?? "")
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .trim()
+    .toLowerCase();
+}
+
+// Aceita os dois formatos de "fields": um objeto { valor: "..." } ou a lista { label, value } que o Tally manda.
+function lerCamposDoTally(campos) {
+  if (Array.isArray(campos)) {
+    return Object.fromEntries(campos.map((campo) => [normalizar(campo?.label ?? campo?.key), campo?.value]));
+  }
+  if (campos && typeof campos === "object") {
+    return Object.fromEntries(Object.entries(campos).map(([nome, valor]) => [normalizar(nome), valor]));
+  }
+  return {};
+}
+
+// "1.250,80" vira 1250.8. Também aceita "89,05", "1.250", "R$ 1.250,80" e números. Recusa "1,250.80".
+function lerValorDoTally(bruto) {
+  if (typeof bruto === "number") return lerValor(bruto);
+  if (typeof bruto !== "string") return null;
+
+  let texto = bruto.replace(/^\s*R\$\s*/i, "").trim();
+  if (/^\d{1,3}(\.\d{3})*,\d{1,2}$/.test(texto) || /^\d+,\d{1,2}$/.test(texto)) {
+    texto = texto.replace(/\./g, "").replace(",", "."); // pontos são milhar, a vírgula é o decimal
+  } else if (/^\d{1,3}(\.\d{3})+$/.test(texto)) {
+    texto = texto.replace(/\./g, ""); // "1.250" é mil duzentos e cinquenta
+  }
+  return lerValor(texto); // confere casas, limite e se é maior que zero
+}
+
+// "05/05/2025" vira "2025-05-05". Também aceita "2025-05-05". Confere se o dia existe.
+function lerDataDoTally(bruta) {
+  if (typeof bruta !== "string") return null;
+
+  const texto = bruta.trim();
+  const br = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(texto);
+  return lerData(br ? `${br[3]}-${br[2]}-${br[1]}` : texto);
+}
+
+function lerSubmissionId(bruto) {
+  return typeof bruto === "string" && /^[\w-]{1,100}$/.test(bruto) ? bruto : null;
+}
+
+app.post("/webhooks/tally", exigirSegredoDoTally, express.json({ limit: "50kb" }), async (req, res) => {
+  const dados = req.body?.data;
+  const campos = lerCamposDoTally(dados?.fields);
+
+  const lancamento = {
+    valor: lerValorDoTally(campos.valor),
+    descricao: lerDescricao(campos.descricao),
+    data: lerDataDoTally(campos.data),
+  };
+  const submissao = lerSubmissionId(dados?.submissionId);
+
+  const invalidos = Object.keys(lancamento).filter((campo) => lancamento[campo] === null);
+  if (submissao === null) invalidos.unshift("submissionId");
+  if (invalidos.length > 0) {
+    return res.status(400).json({ erro: "campos_invalidos", campos: invalidos });
+  }
+
+  const mensagem = "Não foi possível salvar o lançamento agora. Tente de novo em instantes.";
+  if (!supabase) {
+    console.error("SUPABASE_URL ou SUPABASE_KEY não estão definidas (ou a URL é inválida).");
+    return responderErroDoBanco(res, mensagem);
+  }
+
+  try {
+    // Um só comando, atômico: se o submissionId já existe, o banco ignora e não devolve linha.
+    // Nada de "select antes do insert": dois envios ao mesmo tempo passariam os dois pela checagem.
+    const { data: inseridos, error } = await supabase
+      .from(TABELA)
+      .upsert(
+        { usuario_id: USUARIO_ID, tipo: "saida", ...lancamento, submissao_tally: submissao },
+        { onConflict: "submissao_tally", ignoreDuplicates: true },
+      )
+      .select("id");
+
+    if (error || !Array.isArray(inseridos)) {
+      // No log entra só o código. A mensagem do banco pode ter detalhe interno.
+      const dica = error?.code === "42501" ? " (permissão negada: confira o GRANT para service_role)" : "";
+      throw new ErroDoBanco(error?.code ? `banco respondeu ${error.code}${dica}` : "sem resposta do banco");
+    }
+
+    const duplicado = inseridos.length === 0;
+    res.status(duplicado ? 200 : 201).json({ duplicado });
+  } catch (erro) {
+    console.error("Falha ao gravar o envio do Tally:", erro instanceof ErroDoBanco ? erro.message : erro);
+    responderErroDoBanco(res, mensagem);
+  }
+});
+
 app.use((req, res) => {
   res.status(404).json({ erro: "rota_nao_encontrada" });
 });
@@ -308,6 +427,9 @@ const servidor = app.listen(PORTA, (erro) => {
   console.log(`financas-claudia ouvindo em http://localhost:${PORTA}`);
   if (!API_KEY) {
     console.warn("Aviso: API_KEY não definida. O POST /lancamentos e o GET /transacoes estão sem proteção.");
+  }
+  if (!TALLY_SECRET) {
+    console.warn("Aviso: TALLY_SECRET não definido. O POST /webhooks/tally vai recusar tudo com 401.");
   }
   if (!SUPABASE_URL || !SUPABASE_KEY) {
     console.warn("Aviso: SUPABASE_URL e SUPABASE_KEY não definidas. O GET /transacoes vai responder 500.");

@@ -14,6 +14,12 @@ create table if not exists public.transacoes (
 
 create index if not exists transacoes_usuario_data_idx on public.transacoes (usuario_id, data);
 
+-- Envios do formulário do Tally (POST /webhooks/tally). O submissionId fica aqui, com ÍNDICE ÚNICO:
+-- o próprio banco impede que o mesmo envio vire dois lançamentos (a API usa upsert com onConflict).
+-- Se a tabela já existe, estas duas linhas bastam; podem ser rodadas de novo sem problema.
+alter table public.transacoes add column if not exists submissao_tally text;
+create unique index if not exists transacoes_submissao_tally_key on public.transacoes (submissao_tally);
+
 -- Sem políticas e sem acesso para as chaves públicas: só a chave secreta do servidor
 -- (que ignora o RLS) lê e grava. A chave publicável fica sem acesso nenhum.
 alter table public.transacoes enable row level security;
